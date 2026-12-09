@@ -41,13 +41,19 @@
       <thead>
         <tr>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
+          <th v-if="meta.key === 'detail'">整段分派</th>
           <th>当前状态</th>
           <th>可执行动作</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+        <tr v-for="row in pagedRows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-if="meta.key === 'detail'" :data-testid="`assign-state-${row.id}`">
+            <span v-if="adoptedMap.has(Number(row.id))" class="tag tag-done">已确认落笔</span>
+            <span v-else-if="assignmentMap.has(Number(row.id))" class="tag tag-pending">已分派待回执</span>
+            <span v-else class="tag tag-idle">未分派</span>
+          </td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -60,15 +66,77 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'sketch'"
+              class="link"
+              type="button"
+              :data-testid="`sketch-confirm-${row.id}`"
+              @click="confirmSketchRow(row)"
+            >
+              发起图幅确认
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="meta.fields.length + (meta.key === 'detail' ? 1 : 0) + 2" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
       </tbody>
     </table></div>
+
+    <nav v-if="totalPages > 1" class="pager" data-testid="pager">
+      <button class="btn" type="button" data-testid="page-prev" :disabled="page === 1" @click="goPage(page - 1)">
+        上一页
+      </button>
+      <span class="pager-info" data-testid="page-info">第 {{ page }} / {{ totalPages }} 页，每页 {{ pageSize }} 行</span>
+      <button class="btn" type="button" data-testid="page-next" :disabled="page === totalPages" @click="goPage(page + 1)">
+        下一页
+      </button>
+      <button class="btn ghost" type="button" data-testid="page-last" @click="goPage(totalPages)">
+        末页（尾点可直接选中）
+      </button>
+    </nav>
+    <p v-else class="pager-info">本页渲染 {{ pagedRows.length }} 个数据行节点</p>
+
+    <!-- 碎部点记：连续地物整段分派 -->
+    <AssignmentPanel v-if="meta.key === 'detail'" @data-changed="reload" />
+
+    <!-- 外业草图：依据本次实际分派决定能否落笔 -->
+    <section v-if="meta.key === 'sketch'" class="assignment-panel" data-testid="sketch-gate-panel">
+      <header class="assignment-head">
+        <div>
+          <h3>图幅确认（落笔依据）</h3>
+          <p class="page-desc">下一个草图确认依据本次实际分派的回执决定能否落笔；只有一边回执不代表整条地物已确认。</p>
+        </div>
+      </header>
+      <table class="data-table sheet-table">
+        <thead>
+          <tr>
+            <th>图幅编号</th><th>来源分派 / 证据</th><th>本图回执</th><th>归本图点 / 交界点</th>
+            <th>未处理原因</th><th>协调状态</th><th>落笔结论</th><th>已确认留痕</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in rows" :key="`gate-${row.id}`" :data-testid="`gate-row-${row.id}`">
+            <td>{{ row['图幅编号'] }}</td>
+            <td>
+              <template v-if="gateDecisions.get(Number(row.id))?.assignmentId">
+                {{ gateDecisions.get(Number(row.id))?.assignmentId }}
+                <div class="page-desc">证据 {{ gateDecisions.get(Number(row.id))?.evidenceId }}</div>
+              </template>
+              <span v-else>—</span>
+            </td>
+            <td :data-testid="`gate-receipt-${row.id}`">{{ gateDecisions.get(Number(row.id))?.receipt || '—' }}</td>
+            <td>{{ gateDecisions.get(Number(row.id))?.pointSummary || '—' }}</td>
+            <td :data-testid="`gate-reason-detail-${row.id}`">{{ gateDecisions.get(Number(row.id))?.sheetReason || '—' }}</td>
+            <td>{{ gateDecisions.get(Number(row.id))?.status || '未参与分派' }}</td>
+            <td :data-testid="`gate-reason-${row.id}`">{{ gateDecisions.get(Number(row.id))?.reason || '—' }}</td>
+            <td>{{ sheetConfirmationCount(row) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -123,7 +191,7 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="page-error">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
@@ -141,6 +209,14 @@ import {
 import type { EntryRow } from '@/data/types'
 import { executeAllFlows } from '@/domain/cross-module'
 import type { CrossModuleFlow } from '@/domain/cross-module'
+import AssignmentPanel from '@/components/AssignmentPanel.vue'
+import {
+  PAGE_SIZE,
+  canDrawSketch,
+  confirmSketch,
+  confirmationsForSheet,
+  listAssignments,
+} from '@/domain/assignment'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -153,6 +229,97 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossModule = ref(false)
+
+// ----- 列表窗口化：1600 笔记录也只渲染当前页的数据行节点 -----
+const pageSize = PAGE_SIZE
+const page = ref(1)
+const totalPages = computed(() => Math.max(1, Math.ceil(rows.value.length / pageSize)))
+const pagedRows = computed(() =>
+  rows.value.slice((page.value - 1) * pageSize, page.value * pageSize),
+)
+
+function goPage(target: number) {
+  page.value = Math.min(Math.max(1, target), totalPages.value)
+}
+
+// ----- 碎部点整段分派状态（仅 detail 模块使用） -----
+const assignmentVersion = ref(0)
+const assignmentMap = computed(() => {
+  void assignmentVersion.value
+  const map = new Map<number, string>()
+  for (const assignment of listAssignments()) {
+    for (const detailId of assignment.detailIds) map.set(detailId, assignment.id)
+  }
+  return map
+})
+const adoptedMap = computed(() => {
+  void assignmentVersion.value
+  const map = new Map<number, string>()
+  for (const assignment of listAssignments()) {
+    for (const item of assignment.sheets) {
+      if (item.confirmedAt) {
+        for (const detailId of [...item.ownDetailIds, ...item.boundaryDetailIds]) {
+          map.set(detailId, assignment.id)
+        }
+      }
+    }
+  }
+  return map
+})
+
+// ----- 草图落笔门禁（仅 sketch 模块使用） -----
+const gateVersion = ref(0)
+const gateDecisions = computed(() => {
+  void gateVersion.value
+  const map = new Map<
+    number,
+    {
+      ok: boolean
+      reason: string
+      assignmentId: string
+      status: string
+      evidenceId: string
+      receipt: string
+      sheetReason: string
+      pointSummary: string
+    }
+  >()
+  if (meta.key !== 'sketch') return map
+  const assignments = listAssignments()
+  for (const row of rows.value) {
+    const sheetCode = String(row['图幅编号'])
+    const decision = canDrawSketch(sheetCode)
+    const assignment = assignments
+      .filter((item) => item.sheets.some((sheet) => sheet.sheetCode === sheetCode))
+      .at(-1)
+    const sheet = assignment?.sheets.find((item) => item.sheetCode === sheetCode)
+    map.set(Number(row.id), {
+      ok: decision.ok,
+      reason: decision.reason,
+      assignmentId: decision.assignmentId,
+      status: assignment?.status ?? '未参与分派',
+      evidenceId: assignment?.evidenceId ?? '',
+      receipt: sheet?.receipt ?? '',
+      sheetReason: sheet?.reason ?? '',
+      pointSummary: sheet
+        ? `专属 ${sheet.ownDetailIds.length} / 交界 ${sheet.boundaryDetailIds.length}`
+        : '',
+    })
+  }
+  return map
+})
+
+function sheetConfirmationCount(row: EntryRow): number {
+  void gateVersion.value
+  return confirmationsForSheet(String(row['图幅编号'])).length
+}
+
+function confirmSketchRow(row: EntryRow) {
+  const result = confirmSketch(String(row['图幅编号']), Number(row.id))
+  errorMessage.value = result.ok ? '' : result.message
+  assignmentVersion.value += 1
+  gateVersion.value += 1
+}
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -252,6 +419,9 @@ async function reload() {
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    page.value = 1
+    assignmentVersion.value += 1
+    gateVersion.value += 1
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }

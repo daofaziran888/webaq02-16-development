@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "acceptance": "vite build && node e2e/chromium-acceptance.mjs"
   },
   "dependencies": {
     "vue": "^3.4.21",
